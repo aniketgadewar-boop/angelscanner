@@ -43,7 +43,8 @@ TURNOVER_POST_10 = 5_00_00_000  # ₹5 Cr
 OPEN_LOW_BUFFER = 0.0025        # 0.25%
 MAX_RANGE_PCT = 1.5             # 0% to 1.5%
 RISK_PER_TRADE = 1000.0         # ₹1,000 fixed risk
-EOD_SQUAREOFF_TIME = dtime(15, 15)
+EOD_SQUAREOFF_TIME = dtime(15, 0)
+EOD_SUMMARY_TIME = dtime(15, 20)
 
 
 # ==========================================
@@ -93,7 +94,7 @@ def now_ist() -> datetime:
     return datetime.now(IST)
 
 
-def send_telegram(msg: str, parse_mode: str = None):
+def send_telegram(msg: str, parse_mode: str = None, reply_markup: dict = None):
     if winsound and "COND-1 SHORT ALERT" in msg:
         try:
             winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
@@ -110,10 +111,35 @@ def send_telegram(msg: str, parse_mode: str = None):
             payload = {"chat_id": TELEGRAM_CHAT_ID, "text": msg}
             if parse_mode:
                 payload["parse_mode"] = parse_mode
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
             requests.post(url, json=payload, timeout=5)
         except Exception as e:
             _cached_tg_ip = None
             print(f"[Telegram Warning] {type(e).__name__}: {e}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def send_telegram_document(filepath: str, caption: str = ""):
+    """Attaches a CSV/Excel-ready report file directly to the Telegram chat."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not os.path.exists(filepath):
+        return
+
+    def _worker():
+        global _cached_tg_ip
+        try:
+            url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
+            with open(filepath, "rb") as doc:
+                requests.post(
+                    url,
+                    data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption},
+                    files={"document": (os.path.basename(filepath), doc, "text/csv")},
+                    timeout=15,
+                )
+        except Exception as e:
+            _cached_tg_ip = None
+            print(f"[Telegram Doc Warning] {type(e).__name__}: {e}")
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -128,7 +154,7 @@ def append_csv(filepath: str, headers: list, row: dict):
 
 
 class PaperTradeEngine:
-    """Alert-only + automatic paper-tracking engine for COND-1 short setups."""
+    """Alert + Telegram Yes/No confirmation + paper-tracking engine for COND-1 short setups."""
 
     TRADE_HEADERS = [
         "Symbol", "Status", "Signal_Time", "Entry_Time", "Exit_Time",
@@ -137,17 +163,113 @@ class PaperTradeEngine:
         "Exit2_Price", "Exit2_Reason", "Realized_PnL"
     ]
 
-    def __init__(self):
+    def __init__(self, on_sell_confirmed=None):
         self.lock = threading.Lock()
         self.pending = {}
         self.active = {}
         self.closed = []
+        self.alerts_count = 0
+        self.on_sell_confirmed = on_sell_confirmed
+
+    def start_telegram_listener(self):
+        if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+            return
+
+        def _poll():
+            global _cached_tg_ip
+            base_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+            offset = None
+
+            try:
+                init = requests.get(f"{base_url}/getUpdates", params={"timeout": 1}, timeout=5).json()
+                if init.get("result"):
+                    offset = init["result"][-1]["update_id"] + 1
+            except Exception:
+                pass
+
+            while True:
+                try:
+                    params = {"timeout": 20, "allowed_updates": '["callback_query"]'}
+                    if offset is not None:
+                        params["offset"] = offset
+
+                    resp = requests.get(f"{base_url}/getUpdates", params=params, timeout=25).json()
+                    for update in resp.get("result", []):
+                        offset = update["update_id"] + 1
+                        cb = update.get("callback_query")
+                        if not cb:
+                            continue
+
+                        msg = cb.get("message", {})
+                        if str(msg.get("chat", {}).get("id")) != TELEGRAM_CHAT_ID:
+                            continue
+
+                        requests.post(
+                            f"{base_url}/answerCallbackQuery",
+                            json={"callback_query_id": cb["id"]},
+                            timeout=5,
+                        )
+
+                        data = cb.get("data", "")
+                        if ":" not in data:
+                            continue
+
+                        action, token = data.split(":", 1)
+                        confirmed_setup = None
+
+                        with self.lock:
+                            setup = self.pending.get(token) or self.active.get(token)
+                            if not setup:
+                                status_line = "\n\n<b>Status: ⚠️ Setup already closed or expired</b>"
+                                base_text = msg.get("text", "")
+                            elif action == "SELL_YES":
+                                setup["confirmed"] = True
+                                confirmed_setup = dict(setup)
+                                base_text = setup["tg_msg"]
+                                status_line = "\n\n<b>Status: ✅ Confirmed — Sell triggered</b>"
+                            else:
+                                self.pending.pop(token, None)
+                                base_text = setup["tg_msg"]
+                                status_line = "\n\n<b>Status: ❌ Cancelled</b>"
+
+                        requests.post(
+                            f"{base_url}/editMessageText",
+                            json={
+                                "chat_id": TELEGRAM_CHAT_ID,
+                                "message_id": msg["message_id"],
+                                "text": base_text + status_line,
+                                "parse_mode": "HTML",
+                                "reply_markup": {"inline_keyboard": []},
+                            },
+                            timeout=8,
+                        )
+
+                        if confirmed_setup:
+                            print(
+                                f"[CONFIRMED SELL] {confirmed_setup['symbol']} | "
+                                f"Entry: {confirmed_setup['entry']:.2f} | "
+                                f"SL1: {confirmed_setup['sl1']:.2f} ({confirmed_setup['sl1_gap_pct']:.2f}%) | "
+                                f"Qty: {confirmed_setup['total_qty']}"
+                            )
+                            if self.on_sell_confirmed:
+                                try:
+                                    self.on_sell_confirmed(confirmed_setup)
+                                except Exception as e:
+                                    print(f"[Execution Hook Error] {confirmed_setup['symbol']}: {e}")
+
+                except Exception as e:
+                    _cached_tg_ip = None
+                    print(f"[Telegram Listener Warning] {type(e).__name__}: {e}")
+                    time.sleep(3)
+
+        threading.Thread(target=_poll, daemon=True).start()
 
     def register_setup(self, token: str, symbol: str, peak_high: float,
                        day_high: float, lowest_low: float,
                        sl_swing_high: float, live_ltp: float):
         with self.lock:
             if token in self.pending or token in self.active:
+                print(f"[SKIP ACTIVE] {symbol} already pending or active")
                 return
 
             entry = round(lowest_low - 0.05, 2)
@@ -160,6 +282,10 @@ class PaperTradeEngine:
 
             risk_r = sl2 - entry
             if risk_r <= 0 or (sl1 - entry) <= 0:
+                print(
+                    f"[SKIP SL1] {symbol} invalid SL gap: Entry={entry:.2f}, "
+                    f"SL1={sl1:.2f}, SL2={sl2:.2f}"
+                )
                 return
 
             range_pct = (risk_r / entry) * 100.0
@@ -167,8 +293,14 @@ class PaperTradeEngine:
                 print(f"[SKIP RANGE] {symbol} Range {range_pct:.2f}% > {MAX_RANGE_PCT}%")
                 return
 
+            sl1_gap_pct = ((sl1 - entry) / entry) * 100.0
+
             half_qty = int(RISK_PER_TRADE // ((sl1 - entry) + (sl2 - entry)))
             if half_qty <= 0:
+                print(
+                    f"[SKIP QTY] {symbol} per-pair risk ₹{(sl1 - entry) + (sl2 - entry):.2f} "
+                    f"> ₹{RISK_PER_TRADE:.0f}"
+                )
                 return
             total_qty = half_qty * 2
             est_risk = round(((sl1 - entry) + (sl2 - entry)) * half_qty, 2)
@@ -177,9 +309,36 @@ class PaperTradeEngine:
             tp2 = round(entry - (2.0 * risk_r), 2)
             sig_time = now_ist().strftime("%H:%M:%S")
 
+            clean_sym = html.escape(symbol.replace("-EQ", "").strip())
+            tg_msg = (
+                f"🔴 <b>COND-1 SHORT ALERT:</b> <code>{clean_sym}</code>\n"
+                f"Time: {sig_time} | Live LTP: ₹{live_ltp:.2f}\n\n"
+                f"📉 <b>Sell Price (Entry):</b> <code>{entry:.2f}</code>\n"
+                f"📦 <b>Qty to Sell:</b> <code>{total_qty}</code> "
+                f"(Leg 1: <code>{half_qty}</code> | Leg 2: <code>{half_qty}</code>)\n\n"
+                f"🛑 <b>SL1 ({half_qty} qty):</b> <code>{sl1:.2f}</code> "
+                f"(Gap: <b>{sl1_gap_pct:.2f}%</b>)\n"
+                f"🛑 <b>SL2 ({half_qty} qty):</b> <code>{sl2:.2f}</code>\n\n"
+                f"🎯 <b>TP1 ({half_qty} qty):</b> <code>{tp1:.2f}</code> "
+                f"(Trail SL2 → <code>{entry:.2f}</code>)\n"
+                f"🎯 <b>TP2 ({half_qty} qty):</b> <code>{tp2:.2f}</code>\n\n"
+                f"📏 Full Range: {range_pct:.2f}% | Est. Risk: ₹{est_risk:.2f}\n"
+                f"Confirm sell order?"
+            )
+
+            reply_markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Yes", "callback_data": f"SELL_YES:{token}"},
+                        {"text": "❌ No", "callback_data": f"SELL_NO:{token}"},
+                    ]
+                ]
+            }
+
             setup = {
                 "token": token,
                 "symbol": symbol,
+                "clean_symbol": symbol.replace("-EQ", "").strip(),
                 "signal_time": sig_time,
                 "peak_high": peak_high,
                 "entry": entry,
@@ -187,43 +346,34 @@ class PaperTradeEngine:
                 "sl2": sl2,
                 "tp1": tp1,
                 "tp2": tp2,
+                "sl1_gap_pct": round(sl1_gap_pct, 3),
                 "range_pct": round(range_pct, 3),
                 "half_qty": half_qty,
                 "total_qty": total_qty,
+                "confirmed": False,
+                "tg_msg": tg_msg,
             }
             self.pending[token] = setup
+            self.alerts_count += 1
 
-            safe_sym = html.escape(symbol)
-            tg_msg = (
-                f"🔴 <b>COND-1 SHORT ALERT: {safe_sym}</b>\n"
-                f"Time: {sig_time} | Live LTP: ₹{live_ltp:.2f}\n\n"
-                f"📉 <b>Sell Price (Entry):</b> <code>{entry:.2f}</code>\n"
-                f"📦 <b>Qty to Sell:</b> <code>{total_qty}</code> "
-                f"(Leg 1: <code>{half_qty}</code> | Leg 2: <code>{half_qty}</code>)\n\n"
-                f"🛑 <b>SL1 ({half_qty} qty):</b> <code>{sl1:.2f}</code>\n"
-                f"🛑 <b>SL2 ({half_qty} qty):</b> <code>{sl2:.2f}</code>\n\n"
-                f"🎯 <b>TP1 ({half_qty} qty):</b> <code>{tp1:.2f}</code> "
-                f"(Trail SL2 → <code>{entry:.2f}</code>)\n"
-                f"🎯 <b>TP2 ({half_qty} qty):</b> <code>{tp2:.2f}</code>\n\n"
-                f"📏 Range: {range_pct:.2f}% | Est. Risk: ₹{est_risk:.2f}"
-            )
             console_msg = (
                 f"\n[COND-1 SHORT ALERT] {symbol} @ {sig_time} (LTP: {live_ltp:.2f})\n"
                 f"  Sell Price : {entry:.2f} | Qty: {total_qty} ({half_qty} + {half_qty})\n"
-                f"  SL1 / SL2  : {sl1:.2f} / {sl2:.2f}\n"
+                f"  SL1 / SL2  : {sl1:.2f} (Gap: {sl1_gap_pct:.2f}%) / {sl2:.2f}\n"
                 f"  TP1 / TP2  : {tp1:.2f} / {tp2:.2f} | Range: {range_pct:.2f}% | Risk: ₹{est_risk:.2f}\n"
             )
             print(console_msg)
-            send_telegram(tg_msg, parse_mode="HTML")
+            send_telegram(tg_msg, parse_mode="HTML", reply_markup=reply_markup)
 
             append_csv(
                 ALERTS_CSV,
-                ["Time", "Symbol", "Entry", "SL1", "SL2", "TP1", "TP2", "Range_Pct", "Total_Qty", "Half_Qty"],
+                ["Time", "Symbol", "Entry", "SL1", "SL1_Gap_Pct", "SL2", "TP1", "TP2", "Range_Pct", "Total_Qty", "Half_Qty"],
                 {
                     "Time": sig_time,
                     "Symbol": symbol,
                     "Entry": f"{entry:.2f}",
                     "SL1": f"{sl1:.2f}",
+                    "SL1_Gap_Pct": setup["sl1_gap_pct"],
                     "SL2": f"{sl2:.2f}",
                     "TP1": f"{tp1:.2f}",
                     "TP2": f"{tp2:.2f}",
@@ -319,6 +469,44 @@ class PaperTradeEngine:
                     trade["exit2_reason"] = "EOD"
                 self._finalize_trade(token)
 
+    def send_eod_summary(self):
+        """Posts daily paper PnL summary and attaches Excel-ready CSV files to Telegram."""
+        with self.lock:
+            closed = list(self.closed)
+            alerts_count = self.alerts_count
+
+        total_trades = len(closed)
+        total_pnl = round(sum(float(r["Realized_PnL"]) for r in closed), 2)
+        wins = sum(1 for r in closed if float(r["Realized_PnL"]) > 0)
+        losses = sum(1 for r in closed if float(r["Realized_PnL"]) < 0)
+        breakeven = total_trades - wins - losses
+        pnl_sign = "+" if total_pnl > 0 else ""
+
+        lines = [
+            f"📊 <b>EOD PAPER SUMMARY ({TODAY})</b>",
+            f"Alerts Sent: <b>{alerts_count}</b> | Closed Trades: <b>{total_trades}</b>",
+            f"Win / Loss / BE: <b>{wins}W / {losses}L / {breakeven}BE</b>",
+            f"Net Paper PnL: <b>₹{pnl_sign}{total_pnl:.2f}</b>",
+        ]
+        if closed:
+            lines.append("")
+            for r in closed:
+                sym = html.escape(r["Symbol"].replace("-EQ", ""))
+                rpnl = float(r["Realized_PnL"])
+                s = "+" if rpnl > 0 else ""
+                lines.append(
+                    f"• <code>{sym}</code>: ₹{s}{rpnl:.2f} ({r['Exit1_Reason']}/{r['Exit2_Reason']})"
+                )
+
+        summary_msg = "\n".join(lines)
+        print(f"\n[EOD SUMMARY {TODAY}] Alerts: {alerts_count} | Trades: {total_trades} | Net PnL: ₹{pnl_sign}{total_pnl:.2f}")
+        send_telegram(summary_msg, parse_mode="HTML")
+
+        if os.path.exists(ALERTS_CSV):
+            send_telegram_document(ALERTS_CSV, caption=f"COND-1 Alerts ({TODAY})")
+        if os.path.exists(TRADES_CSV):
+            send_telegram_document(TRADES_CSV, caption=f"COND-1 Paper Trades ({TODAY})")
+
     def _finalize_trade(self, token: str):
         trade = self.active.pop(token)
         pnl1 = (trade["entry"] - trade["exit1_price"]) * trade["half_qty"]
@@ -379,6 +567,12 @@ class SymbolState:
         self.peak_candle = None
         self.window_lowest_low = None
         self.sl_swing_high = 0.0
+        self.last_filter_log_min = None
+
+
+def handle_confirmed_sell(setup: dict):
+    """Hook triggered when you tap 'Yes' in Telegram. Wire Flattrade execution here."""
+    print(f"[EXECUTION HOOK] Ready to route {setup['clean_symbol']} | Entry: {setup['entry']} | Qty: {setup['total_qty']}")
 
 
 class AngelCond1Scanner:
@@ -389,8 +583,9 @@ class AngelCond1Scanner:
             tok: SymbolState(tok, self.universe[tok]["symbol"])
             for tok in self.tokens
         }
-        self.engine = PaperTradeEngine()
+        self.engine = PaperTradeEngine(on_sell_confirmed=handle_confirmed_sell)
         self.squared_off = False
+        self.summary_sent = False
         self.sockets = []
         self.chunks = []
         self.session = None
@@ -404,9 +599,9 @@ class AngelCond1Scanner:
     def _history_worker(self):
         """Runs getCandleData strictly one at a time so requests never collide."""
         while True:
-            st = self.hist_queue.get()
+            st, expected_trigger_min, peak_snapshot = self.hist_queue.get()
             try:
-                self._verify_and_register(st)
+                self._verify_and_register(st, expected_trigger_min, peak_snapshot)
             except Exception as e:
                 print(f"[Verify Error] {st.symbol}: {e}")
             finally:
@@ -484,7 +679,7 @@ class AngelCond1Scanner:
 
         backoffs = (1.5, 3.0, 6.0, 10.0, 15.0)
         for attempt, delay in enumerate(backoffs, start=1):
-            time.sleep(0.65)  # ~92 req/min ceiling (safe under AngelOne's 120/min cap)
+            time.sleep(0.65)
             now = now_ist()
             payload = {
                 "exchange": "NSE",
@@ -526,16 +721,48 @@ class AngelCond1Scanner:
 
         return []
 
-    def _verify_and_register(self, st: SymbolState):
-        """Verifies COND-1 against full 09:15-now 1m history before registering setup."""
-        try:
-            candles = self._fetch_today_1m_candles(st.token)
-            if len(candles) < 3:
-                return
+    def _restore_peak_if_unbroken(self, st: SymbolState, peak_snapshot: dict):
+        """Restores peak tracking if verification aborted due to transient API lag and price hasn't broken peak high."""
+        if (
+            st.peak_candle is None
+            and not st.broken_5m_low
+            and st.ltp <= peak_snapshot["peak_candle"]["high"]
+        ):
+            st.peak_candle = peak_snapshot["peak_candle"]
+            st.window_lowest_low = peak_snapshot["window_lowest_low"]
+            st.sl_swing_high = peak_snapshot["sl_swing_high"]
 
-            cur_min_prefix = now_ist().strftime("%Y-%m-%dT%H:%M")
-            closed = [c for c in candles if not str(c[0]).startswith(cur_min_prefix)]
-            if len(closed) < 2:
+    def _verify_and_register(self, st: SymbolState, expected_trigger_min: str, peak_snapshot: dict):
+        """Verifies COND-1 against full 09:15-now 1m history, waiting if the trigger candle hasn't settled yet."""
+        try:
+            closed = []
+            for attempt in range(3):
+                candles = self._fetch_today_1m_candles(st.token)
+                if len(candles) < 3:
+                    self._restore_peak_if_unbroken(st, peak_snapshot)
+                    return
+
+                cur_min_prefix = now_ist().strftime("%Y-%m-%dT%H:%M")
+                closed = [c for c in candles if not str(c[0]).startswith(cur_min_prefix)]
+                if len(closed) < 2:
+                    self._restore_peak_if_unbroken(st, peak_snapshot)
+                    return
+
+                last_closed_ts = str(closed[-1][0])
+                if last_closed_ts.startswith(expected_trigger_min):
+                    break
+
+                if last_closed_ts < expected_trigger_min and attempt < 2:
+                    time.sleep(1.5)
+                    continue
+                break
+
+            if not str(closed[-1][0]).startswith(expected_trigger_min):
+                print(
+                    f"[SKIP HIST LAG] {st.symbol} expected {expected_trigger_min}, "
+                    f"API latest closed was {closed[-1][0]} (preserving peak state)"
+                )
+                self._restore_peak_if_unbroken(st, peak_snapshot)
                 return
 
             day_high = max(float(c[2]) for c in closed)
@@ -603,26 +830,26 @@ class AngelCond1Scanner:
             with self.verify_lock:
                 self.verifying.discard(st.token)
 
-    def _passes_filters(self, st: SymbolState, ts: datetime) -> bool:
+    def _check_filters_with_reason(self, st: SymbolState, ts: datetime) -> tuple[bool, str]:
         if st.broken_5m_low:
-            return False
+            return False, "broke 5m open low"
         if st.ltp <= MIN_PRICE:
-            return False
+            return False, f"LTP {st.ltp:.2f} <= {MIN_PRICE}"
         if st.prev_close <= 0 or st.ltp <= st.prev_close:
-            return False
+            return False, f"LTP {st.ltp:.2f} <= prev_close {st.prev_close:.2f}"
         if st.best_bid > 0 and st.best_ask > 0:
             spread_pct = ((st.best_ask - st.best_bid) / st.ltp) * 100.0
             if spread_pct > MAX_SPREAD_PCT:
-                return False
+                return False, f"spread {spread_pct:.2f}% > {MAX_SPREAD_PCT}%"
         turnover = st.day_vol * st.ltp
         min_turnover = TURNOVER_PRE_10 if ts.time() < dtime(10, 0) else TURNOVER_POST_10
         if turnover < min_turnover:
-            return False
+            return False, f"turnover ₹{turnover / 1e7:.2f}Cr < ₹{min_turnover / 1e7:.1f}Cr"
         if ts.time() >= dtime(9, 20) and st.open_5m_low < float("inf"):
             if st.ltp < st.open_5m_low * (1.0 - OPEN_LOW_BUFFER):
                 st.broken_5m_low = True
-                return False
-        return True
+                return False, "broke 5m open low buffer"
+        return True, ""
 
     def _process_closed_candle(self, st: SymbolState, candle: dict, ts: datetime):
         self.engine.on_candle_close(st.token, candle["close"])
@@ -645,7 +872,6 @@ class AngelCond1Scanner:
         if is_new_max_vol:
             st.max_1m_vol = candle["volume"]
 
-        # Step 2: If already watching a peak candle, keep tracking regardless of spread flicker
         if st.peak_candle is not None:
             if candle["close"] > st.peak_candle["high"]:
                 st.peak_candle = None
@@ -655,20 +881,31 @@ class AngelCond1Scanner:
 
                 is_green = candle["close"] > candle["open"]
                 if is_green:
+                    peak_snapshot = {
+                        "peak_candle": dict(st.peak_candle),
+                        "window_lowest_low": st.window_lowest_low,
+                        "sl_swing_high": st.sl_swing_high,
+                    }
                     st.peak_candle = None
+                    expected_trigger_min = st.current_min.strftime("%Y-%m-%dT%H:%M")
                     with self.verify_lock:
                         if st.token in self.verifying:
                             return
                         self.verifying.add(st.token)
-                    self.hist_queue.put(st)
+                    self.hist_queue.put((st, expected_trigger_min, peak_snapshot))
                     return
 
-        # Step 1: Lock a fresh peak candle (day high + highest 1m volume) if filters pass
         if is_at_day_high and is_new_max_vol:
-            if self._passes_filters(st, ts):
+            passed, reason = self._check_filters_with_reason(st, ts)
+            if passed:
                 st.peak_candle = candle
                 st.window_lowest_low = candle["low"]
                 st.sl_swing_high = 0.0
+            else:
+                # Log once per minute per candidate that hit day high + max vol
+                if st.last_filter_log_min != st.current_min and st.ltp > MIN_PRICE:
+                    st.last_filter_log_min = st.current_min
+                    print(f"[SKIP FILTER] {st.symbol} @ {st.current_min.strftime('%H:%M')} — {reason}")
 
     def handle_tick(self, msg: dict):
         token = str(msg.get("token", "")).strip()
@@ -681,10 +918,11 @@ class AngelCond1Scanner:
         if ts.time() < dtime(9, 15):
             return
 
-        if ts.time() >= EOD_SQUAREOFF_TIME and not self.squared_off:
-            self.squared_off = True
-            ltp_map = {t: s.ltp for t, s in self.states.items()}
-            self.engine.square_off_all(ltp_map)
+        if EOD_SQUAREOFF_TIME <= ts.time() < dtime(15, 30):
+            if not self.squared_off:
+                self.squared_off = True
+                ltp_map = {t: s.ltp for t, s in self.states.items()}
+                self.engine.square_off_all(ltp_map)
             return
 
         ltp = msg.get("last_traded_price", 0) / 100.0
@@ -772,6 +1010,13 @@ class AngelCond1Scanner:
             except Exception:
                 pass
         self.sockets.clear()
+
+        # Reset per-minute baseline across states so post-reconnect cumulative volume
+        # jumps don't create a fake single-candle max_1m_vol spike.
+        for st in self.states.values():
+            st.current_min = None
+            st.cur_candle = None
+
         self.last_tick_ts = time.time()
 
         for idx, chunk in enumerate(self.chunks, start=1):
@@ -784,6 +1029,7 @@ class AngelCond1Scanner:
 
     def start(self):
         self.session = get_angel_session()
+        self.engine.start_telegram_listener()
 
         self.chunks = [
             self.tokens[i : i + MAX_WS_SYMBOLS]
@@ -801,9 +1047,16 @@ class AngelCond1Scanner:
             while True:
                 time.sleep(5)
                 ts = now_ist()
+                if EOD_SQUAREOFF_TIME <= ts.time() < dtime(15, 30) and not self.squared_off:
+                    self.squared_off = True
+                    ltp_map = {t: s.ltp for t, s in self.states.items()}
+                    self.engine.square_off_all(ltp_map)
+                if EOD_SUMMARY_TIME <= ts.time() < dtime(15, 35) and not self.summary_sent:
+                    self.summary_sent = True
+                    self.engine.send_eod_summary()
                 if dtime(9, 15) <= ts.time() < dtime(15, 30):
                     if time.time() - self.last_tick_ts > 15.0:
-                        print("[Watchdog] Tick stall >15s detected (network switch?). Reconnecting WebSockets...")
+                        print("[Watchdog] Tick stall >15s detected. Reconnecting WebSockets...")
                         self._launch_all_sockets()
         except KeyboardInterrupt:
             print("Shutting down AngelScanner...")
